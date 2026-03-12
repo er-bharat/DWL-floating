@@ -8,6 +8,8 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +26,7 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_drm.h>
 #include <wlr/types/wlr_export_dmabuf_v1.h>
+#include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_ext_data_control_v1.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_gamma_control_v1.h>
@@ -41,6 +44,7 @@
 #include <wlr/types/wlr_output_power_management_v1.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_pointer_gestures_v1.h>
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
@@ -75,7 +79,7 @@
 #define MAX(A, B)               ((A) > (B) ? (A) : (B))
 #define MIN(A, B)               ((A) < (B) ? (A) : (B))
 #define CLEANMASK(mask)         (mask & ~WLR_MODIFIER_CAPS)
-#define VISIBLEON(C, M)         ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]))
+#define VISIBLEON(C, M)         ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]) && !(C)->isminimized)
 #define LENGTH(X)               (sizeof X / sizeof X[0])
 #define END(A)                  ((A) + LENGTH(A))
 #define TAGMASK                 ((1u << TAGCOUNT) - 1)
@@ -129,6 +133,13 @@ typedef struct {
 	struct wl_listener fullscreen;
 	struct wl_listener set_decoration_mode;
 	struct wl_listener destroy_decoration;
+	struct wlr_foreign_toplevel_handle_v1 *foreign_toplevel;
+	struct wl_listener factivate;
+	struct wl_listener fclose;
+	struct wl_listener ffullscreen;
+	struct wl_listener fmaximize;
+	struct wl_listener fminimize;
+	struct wl_listener fdestroy;
 #ifdef XWAYLAND
 	struct wl_listener activate;
 	struct wl_listener associate;
@@ -138,7 +149,7 @@ typedef struct {
 #endif
 	unsigned int bw;
 	uint32_t tags;
-	int isfloating, isurgent, isfullscreen;
+	int isfloating, isurgent, isfullscreen, ismaximized, isminimized;
 	uint32_t resize; /* configure serial of a pending resize */
 } Client;
 
@@ -240,6 +251,17 @@ typedef struct {
 	struct wl_listener destroy;
 } SessionLock;
 
+typedef struct SizeHint SizeHint;
+struct SizeHint {
+	char app_id[256];
+	int x;
+	int y;
+	int width;
+	int height;
+	int has_pos; /* 1 if x/y were explicitly saved, 0 if not */
+	SizeHint *next;
+};
+
 /* function declarations */
 static void applybounds(Client *c, struct wlr_box *bbox);
 static void applyrules(Client *c);
@@ -249,6 +271,12 @@ static void arrangelayer(Monitor *m, struct wl_list *list,
 static void arrangelayers(Monitor *m);
 static void axisnotify(struct wl_listener *listener, void *data);
 static void buttonpress(struct wl_listener *listener, void *data);
+static void pinchbegin(struct wl_listener *listener, void *data);
+static void pinchupdate(struct wl_listener *listener, void *data);
+static void pinchend(struct wl_listener *listener, void *data);
+static void swipebegin(struct wl_listener *listener, void *data);
+static void swipeupdate(struct wl_listener *listener, void *data);
+static void swipeend(struct wl_listener *listener, void *data);
 static void chvt(const Arg *arg);
 static void checkidleinhibitor(struct wlr_surface *exclude);
 static void cleanup(void);
@@ -330,6 +358,7 @@ static void setmon(Client *c, Monitor *m, uint32_t newtags);
 static void setpsel(struct wl_listener *listener, void *data);
 static void setsel(struct wl_listener *listener, void *data);
 static void setup(void);
+static void runautostart(void);
 static void spawn(const Arg *arg);
 static void startdrag(struct wl_listener *listener, void *data);
 static void tag(const Arg *arg);
@@ -352,9 +381,25 @@ static Monitor *xytomon(double x, double y);
 static void xytonode(double x, double y, struct wlr_surface **psurface,
 		Client **pc, LayerSurface **pl, double *nx, double *ny);
 static void zoom(const Arg *arg);
+static void sizehints_load(void);
+static void sizehints_save(void);
+static SizeHint *sizehints_get(const char *app_id);
+static void sizehints_set(const char *app_id, int x, int y, int has_pos, int width, int height);
+static void createforeigntoplevel(Client *c);
+static void factivatenotify(struct wl_listener *listener, void *data);
+static void fclosenotify(struct wl_listener *listener, void *data);
+static void fdestroynotify(struct wl_listener *listener, void *data);
+static void ffullscreennotify(struct wl_listener *listener, void *data);
+static void fmaximizenotify(struct wl_listener *listener, void *data);
+static void fminimizenotify(struct wl_listener *listener, void *data);
+static void setmaximized(Client *c, int maximized);
+static void setminimized(Client *c, int minimized);
+static void togglemaximize(const Arg *arg);
+static void toggleminimize(const Arg *arg);
 
 /* variables */
 static pid_t child_pid = -1;
+static SizeHint *sizehints = NULL;
 static int locked;
 static void *exclusive_focus;
 static struct wl_display *dpy;
@@ -387,6 +432,7 @@ static struct wlr_output_power_manager_v1 *power_mgr;
 static struct wlr_pointer_constraints_v1 *pointer_constraints;
 static struct wlr_relative_pointer_manager_v1 *relative_pointer_mgr;
 static struct wlr_pointer_constraint_v1 *active_constraint;
+static struct wlr_pointer_gestures_v1 *pointer_gestures;
 
 static struct wlr_cursor *cursor;
 static struct wlr_xcursor_manager *cursor_mgr;
@@ -413,6 +459,12 @@ static struct wl_listener cursor_button = {.notify = buttonpress};
 static struct wl_listener cursor_frame = {.notify = cursorframe};
 static struct wl_listener cursor_motion = {.notify = motionrelative};
 static struct wl_listener cursor_motion_absolute = {.notify = motionabsolute};
+static struct wl_listener cursor_pinch_begin = {.notify = pinchbegin};
+static struct wl_listener cursor_pinch_update = {.notify = pinchupdate};
+static struct wl_listener cursor_pinch_end = {.notify = pinchend};
+static struct wl_listener cursor_swipe_begin = {.notify = swipebegin};
+static struct wl_listener cursor_swipe_update = {.notify = swipeupdate};
+static struct wl_listener cursor_swipe_end = {.notify = swipeend};
 static struct wl_listener gpu_reset = {.notify = gpureset};
 static struct wl_listener layout_change = {.notify = updatemons};
 static struct wl_listener new_idle_inhibitor = {.notify = createidleinhibitor};
@@ -436,6 +488,7 @@ static struct wl_listener request_set_cursor_shape = {.notify = setcursorshape};
 static struct wl_listener request_start_drag = {.notify = requeststartdrag};
 static struct wl_listener start_drag = {.notify = startdrag};
 static struct wl_listener new_session_lock = {.notify = locksession};
+static struct wlr_foreign_toplevel_manager_v1 *foreign_toplevel_mgr;
 
 #ifdef XWAYLAND
 static void activatex11(struct wl_listener *listener, void *data);
@@ -486,6 +539,11 @@ applyrules(Client *c)
 
 	appid = client_get_appid(c);
 	title = client_get_title(c);
+	
+	if (c->foreign_toplevel) {
+		wlr_foreign_toplevel_handle_v1_set_app_id(c->foreign_toplevel, appid);
+		wlr_foreign_toplevel_handle_v1_set_title(c->foreign_toplevel, title);
+	}
 
 	for (r = rules; r < END(rules); r++) {
 		if ((!r->title || strstr(title, r->title))
@@ -602,6 +660,55 @@ arrangelayers(Monitor *m)
 			return;
 		}
 	}
+}
+
+void
+pinchbegin(struct wl_listener *listener, void *data)
+{
+	struct wlr_pointer_pinch_begin_event *event = data;
+	wlr_pointer_gestures_v1_send_pinch_begin(pointer_gestures, seat,
+			event->time_msec, event->fingers);
+}
+
+void
+pinchupdate(struct wl_listener *listener, void *data)
+{
+	struct wlr_pointer_pinch_update_event *event = data;
+	wlr_pointer_gestures_v1_send_pinch_update(pointer_gestures, seat,
+			event->time_msec, event->dx, event->dy,
+			event->scale, event->rotation);
+}
+
+void
+pinchend(struct wl_listener *listener, void *data)
+{
+	struct wlr_pointer_pinch_end_event *event = data;
+	wlr_pointer_gestures_v1_send_pinch_end(pointer_gestures, seat,
+			event->time_msec, event->cancelled);
+}
+
+void
+swipebegin(struct wl_listener *listener, void *data)
+{
+	struct wlr_pointer_swipe_begin_event *event = data;
+	wlr_pointer_gestures_v1_send_swipe_begin(pointer_gestures, seat,
+			event->time_msec, event->fingers);
+}
+
+void
+swipeupdate(struct wl_listener *listener, void *data)
+{
+	struct wlr_pointer_swipe_update_event *event = data;
+	wlr_pointer_gestures_v1_send_swipe_update(pointer_gestures, seat,
+			event->time_msec, event->dx, event->dy);
+}
+
+void
+swipeend(struct wl_listener *listener, void *data)
+{
+	struct wlr_pointer_swipe_end_event *event = data;
+	wlr_pointer_gestures_v1_send_swipe_end(pointer_gestures, seat,
+			event->time_msec, event->cancelled);
 }
 
 void
@@ -760,6 +867,12 @@ cleanuplisteners(void)
 	wl_list_remove(&cursor_frame.link);
 	wl_list_remove(&cursor_motion.link);
 	wl_list_remove(&cursor_motion_absolute.link);
+	wl_list_remove(&cursor_pinch_begin.link);
+	wl_list_remove(&cursor_pinch_update.link);
+	wl_list_remove(&cursor_pinch_end.link);
+	wl_list_remove(&cursor_swipe_begin.link);
+	wl_list_remove(&cursor_swipe_update.link);
+	wl_list_remove(&cursor_swipe_end.link);
 	wl_list_remove(&gpu_reset.link);
 	wl_list_remove(&new_idle_inhibitor.link);
 	wl_list_remove(&layout_change.link);
@@ -875,10 +988,31 @@ commitnotify(struct wl_listener *listener, void *data)
 				WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
 		if (c->decoration)
 			requestdecorationmode(&c->set_decoration_mode, c->decoration);
-		wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, 0, 0);
+
+		/* Restore saved size if we have one for this app_id */
+		{
+			const char *appid = client_get_appid(c);
+			SizeHint *sh = appid ? sizehints_get(appid) : NULL;
+			if (sh && sh->width > 0 && sh->height > 0)
+				wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel,
+						sh->width, sh->height);
+			else
+				wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, 0, 0);
+		}
 		return;
 	}
 
+	/* For floating windows apply saved position every commit until the
+	 * client has acknowledged its configure (resize != 0 means pending).
+	 * This overwrites any 0,0 the client may have set itself. */
+	if (c->isfloating && !c->isfullscreen && c->type == XDGShell) {
+		const char *appid = client_get_appid(c);
+		SizeHint *sh = appid ? sizehints_get(appid) : NULL;
+		if (sh && sh->has_pos && c->geom.x == 0 && c->geom.y == 0) {
+			c->geom.x = sh->x;
+			c->geom.y = sh->y;
+		}
+	}
 	resize(c, c->geom, (c->isfloating && !c->isfullscreen));
 
 	/* mark a pending resize as completed */
@@ -1411,7 +1545,10 @@ focusclient(Client *c, int lift)
 	if (locked)
 		return;
 
-	/* Raise client in stacking order if requested */
+	/* Raise client in stacking order if requested — must happen before the
+	 * early-return below so that a click always raises even when the client
+	 * already holds keyboard focus (e.g. after sloppy focus gave it focus
+	 * without raising). */
 	if (c && lift)
 		wlr_scene_node_raise_to_top(&c->scene->node);
 
@@ -1454,6 +1591,8 @@ focusclient(Client *c, int lift)
 			client_set_border_color(old_c, bordercolor);
 
 			client_activate_surface(old, 0);
+			if (old_c->foreign_toplevel)
+				wlr_foreign_toplevel_handle_v1_set_activated(old_c->foreign_toplevel, 0);
 		}
 	}
 	printstatus();
@@ -1472,6 +1611,8 @@ focusclient(Client *c, int lift)
 
 	/* Activate the new client */
 	client_activate_surface(client_surface(c), 1);
+	if (c->foreign_toplevel)
+		wlr_foreign_toplevel_handle_v1_set_activated(c->foreign_toplevel, 1);
 }
 
 void
@@ -1773,6 +1914,7 @@ mapnotify(struct wl_listener *listener, void *data)
 				c->isurgent ? urgentcolor : bordercolor);
 		c->border[i]->node.data = c;
 	}
+	createforeigntoplevel(c);
 
 	/* Initialize client geometry with room for border */
 	client_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
@@ -1791,8 +1933,21 @@ mapnotify(struct wl_listener *listener, void *data)
 		c->isfloating = 1;
 		setmon(c, p->mon, p->tags);
 	} else {
+		/* Pre-load saved position into geom before applyrules/setmon so
+		 * that setmon's resize(c, c->geom, 0) and the layout engine all
+		 * start from the right coordinates. */
+		if (c->type == XDGShell) {
+			const char *appid = client_get_appid(c);
+			SizeHint *sh = appid ? sizehints_get(appid) : NULL;
+			if (sh && sh->has_pos) {
+				c->geom.x = sh->x;
+				c->geom.y = sh->y;
+			}
+		}
 		applyrules(c);
 	}
+	/* Focus and raise the new client */
+	focusclient(c, 1);
 	printstatus();
 
 unset_fullscreen:
@@ -1808,17 +1963,11 @@ maximizenotify(struct wl_listener *listener, void *data)
 {
 	/* This event is raised when a client would like to maximize itself,
 	 * typically because the user clicked on the maximize button on
-	 * client-side decorations. dwl doesn't support maximization, but
-	 * to conform to xdg-shell protocol we still must send a configure.
-	 * Since xdg-shell protocol v5 we should ignore request of unsupported
-	 * capabilities, just schedule a empty configure when the client uses <5
-	 * protocol version
-	 * wlr_xdg_surface_schedule_configure() is used to send an empty reply. */
+	 * client-side decorations. Toggle maximize state; for older protocol
+	 * versions that don't support WM capabilities we honour the request
+	 * directly instead of ignoring it. */
 	Client *c = wl_container_of(listener, c, maximize);
-	if (c->surface.xdg->initialized
-			&& wl_resource_get_version(c->surface.xdg->toplevel->resource)
-					< XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION)
-		wlr_xdg_surface_schedule_configure(c->surface.xdg);
+	setmaximized(c, !c->ismaximized);
 }
 
 void
@@ -2250,6 +2399,9 @@ run(char *startup_cmd)
 	if (!wlr_backend_start(backend))
 		die("startup: backend_start");
 
+	/* Launch autostart programs defined in config.h */
+	runautostart();
+
 	/* Now that the socket exists and the backend is started, run the startup command */
 	if (startup_cmd) {
 		int piperw[2];
@@ -2332,6 +2484,52 @@ setcursorshape(struct wl_listener *listener, void *data)
 }
 
 void
+setmaximized(Client *c, int maximized)
+{
+	c->ismaximized = maximized;
+	if (!c->mon || !client_surface(c)->mapped)
+		return;
+	/* A fullscreen client takes priority — don't resize it */
+	if (c->isfullscreen)
+		return;
+	if (maximized) {
+		c->prev = c->geom;
+		/* Fill the monitor's usable work area (respects layer-shell panels) */
+		resize(c, c->mon->w, 0);
+	} else {
+		resize(c, c->prev, 0);
+	}
+	if (c->foreign_toplevel)
+		wlr_foreign_toplevel_handle_v1_set_maximized(c->foreign_toplevel, maximized);
+	arrange(c->mon);
+	printstatus();
+}
+
+void
+setminimized(Client *c, int minimized)
+{
+	c->isminimized = minimized;
+	if (!c->mon)
+		return;
+	if (minimized) {
+		/* Hide the scene node so the window disappears from screen */
+		wlr_scene_node_set_enabled(&c->scene->node, 0);
+		if (c->foreign_toplevel)
+			wlr_foreign_toplevel_handle_v1_set_minimized(c->foreign_toplevel, 1);
+		/* Focus the next visible client on this monitor */
+		focusclient(focustop(c->mon), 1);
+	} else {
+		/* Restore the scene node */
+		wlr_scene_node_set_enabled(&c->scene->node, 1);
+		if (c->foreign_toplevel)
+			wlr_foreign_toplevel_handle_v1_set_minimized(c->foreign_toplevel, 0);
+		focusclient(c, 1);
+	}
+	arrange(c->mon);
+	printstatus();
+}
+
+void
 setfloating(Client *c, int floating)
 {
 	Client *p = client_get_parent(c);
@@ -2409,12 +2607,17 @@ setmon(Client *c, Monitor *m, uint32_t newtags)
 	c->prev = c->geom;
 
 	/* Scene graph sends surface leave/enter events on move and resize */
-	if (oldmon)
+	if (oldmon) {
+		if (c->foreign_toplevel)
+			wlr_foreign_toplevel_handle_v1_output_leave(c->foreign_toplevel, oldmon->wlr_output);
 		arrange(oldmon);
+	}
 	if (m) {
 		/* Make sure window actually overlaps with the monitor */
 		resize(c, c->geom, 0);
 		c->tags = newtags ? newtags : m->tagset[m->seltags]; /* assign tags of target monitor */
+		if (c->foreign_toplevel)
+			wlr_foreign_toplevel_handle_v1_output_enter(c->foreign_toplevel, m->wlr_output);
 		setfullscreen(c, c->isfullscreen); /* This will call arrange(c->mon) */
 		setfloating(c, c->isfloating);
 	}
@@ -2532,6 +2735,8 @@ setup(void)
 	wl_signal_add(&activation->events.request_activate, &request_activate);
 
 	wlr_scene_set_gamma_control_manager_v1(scene, wlr_gamma_control_manager_v1_create(dpy));
+	
+	foreign_toplevel_mgr = wlr_foreign_toplevel_manager_v1_create(dpy);
 
 	power_mgr = wlr_output_power_manager_v1_create(dpy);
 	wl_signal_add(&power_mgr->events.set_mode, &output_power_mgr_set_mode);
@@ -2616,6 +2821,16 @@ setup(void)
 	wl_signal_add(&cursor->events.button, &cursor_button);
 	wl_signal_add(&cursor->events.axis, &cursor_axis);
 	wl_signal_add(&cursor->events.frame, &cursor_frame);
+	wl_signal_add(&cursor->events.pinch_begin, &cursor_pinch_begin);
+	wl_signal_add(&cursor->events.pinch_update, &cursor_pinch_update);
+	wl_signal_add(&cursor->events.pinch_end, &cursor_pinch_end);
+	wl_signal_add(&cursor->events.swipe_begin, &cursor_swipe_begin);
+	wl_signal_add(&cursor->events.swipe_update, &cursor_swipe_update);
+	wl_signal_add(&cursor->events.swipe_end, &cursor_swipe_end);
+
+	pointer_gestures = wlr_pointer_gestures_v1_create(dpy);
+
+	sizehints_load();
 
 	cursor_shape_mgr = wlr_cursor_shape_manager_v1_create(dpy, 1);
 	wl_signal_add(&cursor_shape_mgr->events.request_set_shape, &request_set_cursor_shape);
@@ -2666,6 +2881,101 @@ setup(void)
 		fprintf(stderr, "failed to setup XWayland X server, continuing without it\n");
 	}
 #endif
+}
+
+static const char *
+sizehints_path(void)
+{
+	static char path[512];
+	const char *state = getenv("XDG_STATE_HOME");
+	if (state && state[0])
+		snprintf(path, sizeof(path), "%s/dwl", state);
+	else
+		snprintf(path, sizeof(path), "%s/.local/state/dwl",
+				getenv("HOME") ? getenv("HOME") : "/tmp");
+	return path;
+}
+
+void
+sizehints_load(void)
+{
+	char fpath[576];
+	const char *dir = sizehints_path();
+	FILE *f;
+	char appid[256];
+	int x, y, w, h;
+
+	snprintf(fpath, sizeof(fpath), "%s/window-sizes", dir);
+	f = fopen(fpath, "r");
+	if (!f)
+		return;
+	while (fscanf(f, "%255s %d %d %d %d\n", appid, &x, &y, &w, &h) == 5)
+		sizehints_set(appid, x, y, 1, w, h);
+	fclose(f);
+}
+
+void
+sizehints_save(void)
+{
+	char fpath[576];
+	char ftmp[580];
+	const char *dir = sizehints_path();
+	FILE *f;
+	SizeHint *sh;
+
+	mkdir(dir, 0755);
+	snprintf(fpath, sizeof(fpath), "%s/window-sizes", dir);
+	snprintf(ftmp,  sizeof(ftmp),  "%s.tmp", fpath);
+
+	f = fopen(ftmp, "w");
+	if (!f)
+		return;
+	for (sh = sizehints; sh; sh = sh->next)
+		fprintf(f, "%s %d %d %d %d\n", sh->app_id, sh->x, sh->y, sh->width, sh->height);
+	fclose(f);
+	rename(ftmp, fpath);
+}
+
+SizeHint *
+sizehints_get(const char *app_id)
+{
+	SizeHint *sh;
+	for (sh = sizehints; sh; sh = sh->next)
+		if (strncmp(sh->app_id, app_id, sizeof(sh->app_id) - 1) == 0)
+			return sh;
+	return NULL;
+}
+
+void
+sizehints_set(const char *app_id, int x, int y, int has_pos, int width, int height)
+{
+	SizeHint *sh = sizehints_get(app_id);
+	if (!sh) {
+		sh = ecalloc(1, sizeof(*sh));
+		strncpy(sh->app_id, app_id, sizeof(sh->app_id) - 1);
+		sh->next = sizehints;
+		sizehints = sh;
+	}
+	if (has_pos) {
+		sh->x       = x;
+		sh->y       = y;
+		sh->has_pos = 1;
+	}
+	sh->width  = width;
+	sh->height = height;
+}
+
+void
+runautostart(void)
+{
+	const char * const *const *p;
+	for (p = autostart; *p; p++) {
+		if (fork() == 0) {
+			setsid();
+			execvp((*p)[0], (char * const *)*p);
+			die("dwl: execvp %s failed:", (*p)[0]);
+		}
+	}
 }
 
 void
@@ -2763,6 +3073,22 @@ togglefullscreen(const Arg *arg)
 }
 
 void
+togglemaximize(const Arg *arg)
+{
+	Client *sel = focustop(selmon);
+	if (sel)
+		setmaximized(sel, !sel->ismaximized);
+}
+
+void
+toggleminimize(const Arg *arg)
+{
+	Client *sel = focustop(selmon);
+	if (sel)
+		setminimized(sel, !sel->isminimized);
+}
+
+void
 toggletag(const Arg *arg)
 {
 	uint32_t newtags;
@@ -2822,6 +3148,23 @@ unmapnotify(struct wl_listener *listener, void *data)
 		grabc = NULL;
 	}
 
+	/* Save window size so it can be restored on next launch.
+	 * Only save for XDG shell windows that have a real app_id and a
+	 * meaningful content size (skip transient/child windows). */
+	if (c->type == XDGShell && !client_is_unmanaged(c)
+			&& !client_get_parent(c)) {
+		const char *appid = client_get_appid(c);
+		int cw = c->geom.width  - 2 * (int)c->bw;
+		int ch = c->geom.height - 2 * (int)c->bw;
+		if (appid && appid[0] && cw > 0 && ch > 0) {
+			/* Save position too, but only for floating windows — tiled
+			 * positions are determined by the layout and not meaningful. */
+			int save_pos = c->isfloating && !c->isfullscreen;
+			sizehints_set(appid, c->geom.x, c->geom.y, save_pos, cw, ch);
+			sizehints_save();
+		}
+	}
+
 	if (client_is_unmanaged(c)) {
 		if (c == exclusive_focus) {
 			exclusive_focus = NULL;
@@ -2832,6 +3175,11 @@ unmapnotify(struct wl_listener *listener, void *data)
 		setmon(c, NULL, 0);
 		wl_list_remove(&c->flink);
 	}
+	if (c->foreign_toplevel) {
+		wlr_foreign_toplevel_handle_v1_destroy(c->foreign_toplevel);
+		c->foreign_toplevel = NULL;
+	}
+	
 
 	wlr_scene_node_destroy(&c->scene->node);
 	printstatus();
@@ -2948,6 +3296,12 @@ void
 updatetitle(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, set_title);
+	if (c->foreign_toplevel) {
+		const char *title;
+		if (!(title = client_get_title(c)))
+			// title = broken;
+		wlr_foreign_toplevel_handle_v1_set_title(c->foreign_toplevel, title);
+	}
 	if (c == focustop(c->mon))
 		printstatus();
 }
@@ -3075,6 +3429,81 @@ zoom(const Arg *arg)
 
 	focusclient(sel, 1);
 	arrange(selmon);
+}
+void
+createforeigntoplevel(Client *c)
+{
+	c->foreign_toplevel = wlr_foreign_toplevel_handle_v1_create(foreign_toplevel_mgr);
+
+	LISTEN(&c->foreign_toplevel->events.request_activate, &c->factivate, factivatenotify);
+	LISTEN(&c->foreign_toplevel->events.request_close, &c->fclose, fclosenotify);
+	LISTEN(&c->foreign_toplevel->events.request_fullscreen, &c->ffullscreen, ffullscreennotify);
+	LISTEN(&c->foreign_toplevel->events.request_maximize, &c->fmaximize, fmaximizenotify);
+	LISTEN(&c->foreign_toplevel->events.request_minimize, &c->fminimize, fminimizenotify);
+	LISTEN(&c->foreign_toplevel->events.destroy, &c->fdestroy, fdestroynotify);
+}
+
+void
+factivatenotify(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, factivate);
+	/* Unminimize if needed before doing anything else */
+	if (c->isminimized)
+		setminimized(c, 0);
+	/* Switch to the monitor the client lives on */
+	if (c->mon && c->mon != selmon) {
+		selmon = c->mon;
+	}
+	/* Switch to the tag(s) the client is on */
+	if (c->mon && c->tags) {
+		c->mon->seltags ^= 1;
+		c->mon->tagset[c->mon->seltags] = c->tags;
+	}
+	focusclient(c, 1);
+	arrange(c->mon);
+	printstatus();
+}
+
+void
+fclosenotify(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, fclose);
+	client_send_close(c);
+}
+
+void
+ffullscreennotify(struct wl_listener *listener, void *data) {
+	Client *c = wl_container_of(listener, c, ffullscreen);
+	struct wlr_foreign_toplevel_handle_v1_fullscreen_event *event = data;
+	setfullscreen(c, event->fullscreen);
+}
+
+void
+fmaximizenotify(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, fmaximize);
+	struct wlr_foreign_toplevel_handle_v1_maximized_event *event = data;
+	setmaximized(c, event->maximized);
+}
+
+void
+fminimizenotify(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, fminimize);
+	struct wlr_foreign_toplevel_handle_v1_minimized_event *event = data;
+	setminimized(c, event->minimized);
+}
+
+void
+fdestroynotify(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, fdestroy);
+	wl_list_remove(&c->factivate.link);
+	wl_list_remove(&c->fclose.link);
+	wl_list_remove(&c->ffullscreen.link);
+	wl_list_remove(&c->fmaximize.link);
+	wl_list_remove(&c->fminimize.link);
+	wl_list_remove(&c->fdestroy.link);
 }
 
 #ifdef XWAYLAND
