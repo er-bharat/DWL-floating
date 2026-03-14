@@ -2494,6 +2494,11 @@ setmaximized(Client *c, int maximized)
 		return;
 	if (maximized) {
 		c->prev = c->geom;
+		/* Zero out the restore position so that unmaximize always lands at
+		 * (0, 0) and so that closing while maximized never persists the
+		 * inflated work-area position into the saved size-hint. */
+		c->prev.x = 0;
+		c->prev.y = 0;
 		/* Fill the monitor's usable work area (respects layer-shell panels) */
 		resize(c, c->mon->w, 0);
 	} else {
@@ -3154,13 +3159,19 @@ unmapnotify(struct wl_listener *listener, void *data)
 	if (c->type == XDGShell && !client_is_unmanaged(c)
 			&& !client_get_parent(c)) {
 		const char *appid = client_get_appid(c);
-		int cw = c->geom.width  - 2 * (int)c->bw;
-		int ch = c->geom.height - 2 * (int)c->bw;
+		/* When the window is closing while maximized, use the pre-maximized
+		 * geometry (c->prev) so we save the original floating size and the
+		 * zeroed-out (0, 0) restore position instead of the inflated
+		 * work-area size and origin. */
+		struct wlr_box *savebox = (c->ismaximized && !c->isfullscreen)
+				? &c->prev : &c->geom;
+		int cw = savebox->width  - 2 * (int)c->bw;
+		int ch = savebox->height - 2 * (int)c->bw;
 		if (appid && appid[0] && cw > 0 && ch > 0) {
 			/* Save position too, but only for floating windows — tiled
 			 * positions are determined by the layout and not meaningful. */
 			int save_pos = c->isfloating && !c->isfullscreen;
-			sizehints_set(appid, c->geom.x, c->geom.y, save_pos, cw, ch);
+			sizehints_set(appid, savebox->x, savebox->y, save_pos, cw, ch);
 			sizehints_save();
 		}
 	}
