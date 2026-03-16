@@ -539,7 +539,7 @@ applyrules(Client *c)
 
 	appid = client_get_appid(c);
 	title = client_get_title(c);
-	
+
 	if (c->foreign_toplevel) {
 		wlr_foreign_toplevel_handle_v1_set_app_id(c->foreign_toplevel, appid);
 		wlr_foreign_toplevel_handle_v1_set_title(c->foreign_toplevel, title);
@@ -972,6 +972,8 @@ commitnotify(struct wl_listener *listener, void *data)
 	Client *c = wl_container_of(listener, c, commit);
 
 	if (c->surface.xdg->initial_commit) {
+		
+		struct wlr_xdg_toplevel *toplevel = c->surface.xdg->toplevel;
 		/*
 		 * Get the monitor this client will be rendered on
 		 * Note that if the user set a rule in which the client is placed on
@@ -989,17 +991,23 @@ commitnotify(struct wl_listener *listener, void *data)
 		if (c->decoration)
 			requestdecorationmode(&c->set_decoration_mode, c->decoration);
 
-		/* Restore saved size if we have one for this app_id */
-		{
+		/*restore the size of the windows*/
+		// struct wlr_xdg_toplevel *toplevel = c->surface.xdg->toplevel;
+		/* Only restore size for non-dialog windows */
+		if (!toplevel->parent) {
 			const char *appid = client_get_appid(c);
 			SizeHint *sh = appid ? sizehints_get(appid) : NULL;
-			if (sh && sh->width > 0 && sh->height > 0)
-				wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel,
-						sh->width, sh->height);
-			else
-				wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, 0, 0);
+			if (sh && sh->width > 0 && sh->height > 0) {
+				wlr_xdg_toplevel_set_size(toplevel, sh->width, sh->height);
+			} else {
+				wlr_xdg_toplevel_set_size(toplevel, 0, 0);
+			}
+		} else {
+			/* Dialogs: let client pick size */
+			wlr_xdg_toplevel_set_size(toplevel, 0, 0);
 		}
-		return;
+
+        return;
 	}
 
 	/* For floating windows apply saved position every commit until the
@@ -2740,7 +2748,7 @@ setup(void)
 	wl_signal_add(&activation->events.request_activate, &request_activate);
 
 	wlr_scene_set_gamma_control_manager_v1(scene, wlr_gamma_control_manager_v1_create(dpy));
-	
+
 	foreign_toplevel_mgr = wlr_foreign_toplevel_manager_v1_create(dpy);
 
 	power_mgr = wlr_output_power_manager_v1_create(dpy);
@@ -3190,7 +3198,7 @@ unmapnotify(struct wl_listener *listener, void *data)
 		wlr_foreign_toplevel_handle_v1_destroy(c->foreign_toplevel);
 		c->foreign_toplevel = NULL;
 	}
-	
+
 
 	wlr_scene_node_destroy(&c->scene->node);
 	printstatus();
