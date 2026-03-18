@@ -530,16 +530,21 @@ applybounds(Client *c, struct wlr_box *bbox)
 void
 applyrules(Client *c)
 {
+	
 	/* rule matching */
 	const char *appid, *title;
 	uint32_t newtags = 0;
 	int i;
 	const Rule *r;
-	Monitor *mon = selmon, *m;
-
+	SizeHint *sh;   
+	Monitor *mon, *m;
+	
 	appid = client_get_appid(c);
+	sh = appid ? sizehints_get(appid) : NULL; 
+	mon = selmon;
+	
 	title = client_get_title(c);
-
+	
 	if (c->foreign_toplevel) {
 		wlr_foreign_toplevel_handle_v1_set_app_id(c->foreign_toplevel, appid);
 		wlr_foreign_toplevel_handle_v1_set_title(c->foreign_toplevel, title);
@@ -560,6 +565,25 @@ applyrules(Client *c)
 
 	c->isfloating |= client_is_float_type(c);
 	setmon(c, mon, newtags);
+	
+	// === NEW: center new windows/dialogs if no saved pos ===
+	// appid = client_get_appid(c); // reuse existing appid variable
+	// SizeHint *sh = appid ? sizehints_get(appid) : NULL;
+	
+	if (!(sh && sh->has_pos)) {
+		Client *parent = client_get_parent(c);
+		
+		if (parent) {
+			// center inside parent area
+			c->geom.x = parent->geom.x + (parent->geom.width - c->geom.width) / 2;
+			c->geom.y = parent->geom.y + (parent->geom.height - c->geom.height) / 2;
+		} else {
+			// center on monitor
+			c->geom.x = c->mon->m.x + (c->mon->m.width - c->geom.width) / 2;
+			c->geom.y = c->mon->m.y + (c->mon->m.height - c->geom.height) / 2;
+		}
+	}
+	// === END CENTERING LOGIC ===
 }
 
 void
@@ -992,7 +1016,6 @@ commitnotify(struct wl_listener *listener, void *data)
 			requestdecorationmode(&c->set_decoration_mode, c->decoration);
 
 		/*restore the size of the windows*/
-		// struct wlr_xdg_toplevel *toplevel = c->surface.xdg->toplevel;
 		/* Only restore size for non-dialog windows */
 		if (!toplevel->parent) {
 			const char *appid = client_get_appid(c);
