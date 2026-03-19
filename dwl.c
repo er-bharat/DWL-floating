@@ -1906,7 +1906,7 @@ locksession(struct wl_listener *listener, void *data)
 
 	wlr_session_lock_v1_send_locked(session_lock);
 }
-
+void sizehints_update(Client *c);
 void
 mapnotify(struct wl_listener *listener, void *data)
 {
@@ -1915,47 +1915,49 @@ mapnotify(struct wl_listener *listener, void *data)
 	Client *w, *c = wl_container_of(listener, c, map);
 	Monitor *m;
 	int i;
-
+	
 	/* Create scene tree for this client and its border */
 	c->scene = client_surface(c)->data = wlr_scene_tree_create(layers[LyrTile]);
 	/* Enabled later by a call to arrange() */
 	wlr_scene_node_set_enabled(&c->scene->node, client_is_unmanaged(c));
 	c->scene_surface = c->type == XDGShell
-			? wlr_scene_xdg_surface_create(c->scene, c->surface.xdg)
-			: wlr_scene_subsurface_tree_create(c->scene, client_surface(c));
+	? wlr_scene_xdg_surface_create(c->scene, c->surface.xdg)
+	: wlr_scene_subsurface_tree_create(c->scene, client_surface(c));
 	c->scene->node.data = c->scene_surface->node.data = c;
-
+	
 	client_get_geometry(c, &c->geom);
-
+	
 	/* Handle unmanaged clients first so we can return prior create borders */
 	if (client_is_unmanaged(c)) {
 		/* Unmanaged clients always are floating */
 		wlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);
 		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
 		client_set_size(c, c->geom.width, c->geom.height);
+		
 		if (client_wants_focus(c)) {
 			focusclient(c, 1);
 			exclusive_focus = c;
 		}
+		
 		goto unset_fullscreen;
 	}
-
+	
 	for (i = 0; i < 4; i++) {
 		c->border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-				c->isurgent ? urgentcolor : bordercolor);
+											 c->isurgent ? urgentcolor : bordercolor);
 		c->border[i]->node.data = c;
 	}
 	createforeigntoplevel(c);
-
+	
 	/* Initialize client geometry with room for border */
 	client_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 	c->geom.width += 2 * c->bw;
 	c->geom.height += 2 * c->bw;
-
+	
 	/* Insert this client into client lists. */
 	wl_list_insert(&clients, &c->link);
 	wl_list_insert(&fstack, &c->flink);
-
+	
 	/* Set initial monitor, tags, floating status, and focus:
 	 * we always consider floating, clients that have parent and thus
 	 * we set the same tags and monitor as its parent.
@@ -1980,14 +1982,15 @@ mapnotify(struct wl_listener *listener, void *data)
 	/* Focus and raise the new client */
 	focusclient(c, 1);
 	printstatus();
-
-unset_fullscreen:
+	
+	unset_fullscreen:
 	m = c->mon ? c->mon : xytomon(c->geom.x, c->geom.y);
 	wl_list_for_each(w, &clients, link) {
 		if (w != c && w != p && w->isfullscreen && m == w->mon && (w->tags & c->tags))
 			setfullscreen(w, 0);
 	}
 }
+
 
 void
 maximizenotify(struct wl_listener *listener, void *data)
@@ -2386,18 +2389,22 @@ requestmonstate(struct wl_listener *listener, void *data)
 void
 resize(Client *c, struct wlr_box geo, int interact)
 {
+	struct wlr_box prev;      /* snapshot previous geometry */
 	struct wlr_box *bbox;
 	struct wlr_box clip;
-
+	
 	if (!c->mon || !client_surface(c)->mapped)
 		return;
-
+	
+	/* capture previous geometry before we mutate c->geom */
+	prev = c->geom;
+	
 	bbox = interact ? &sgeom : &c->mon->w;
-
+	
 	client_set_bounds(c, geo.width, geo.height);
 	c->geom = geo;
 	applybounds(c, bbox);
-
+	
 	/* Update scene-graph, including borders */
 	wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
 	wlr_scene_node_set_position(&c->scene_surface->node, c->bw, c->bw);
@@ -2408,11 +2415,21 @@ resize(Client *c, struct wlr_box geo, int interact)
 	wlr_scene_node_set_position(&c->border[1]->node, 0, c->geom.height - c->bw);
 	wlr_scene_node_set_position(&c->border[2]->node, 0, c->bw);
 	wlr_scene_node_set_position(&c->border[3]->node, c->geom.width - c->bw, c->bw);
-
+	
 	/* this is a no-op if size hasn't changed */
-	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
-			c->geom.height - 2 * c->bw);
-	client_get_clip(c, &clip);
+	c->resize = client_set_size(c, c->geom.width - 2 * c->bw, c->geom.height - 2 * c->bw);
+	
+	/* persist size hints on interactive move/resize for floating XDG windows
+	 * only when geometry actually changed compared to prev snapshot */
+	if (interact && c->type == XDGShell && !client_is_unmanaged(c)
+		&& c->isfloating && !c->ismaximized && !c->isfullscreen) {
+		if (prev.x != c->geom.x || prev.y != c->geom.y
+			|| prev.width != c->geom.width || prev.height != c->geom.height) {
+			sizehints_update(c);
+			}
+		}
+		
+		client_get_clip(c, &clip);
 	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
 }
 
@@ -2958,11 +2975,11 @@ sizehints_save(void)
 	const char *dir = sizehints_path();
 	FILE *f;
 	SizeHint *sh;
-
+	
 	mkdir(dir, 0755);
 	snprintf(fpath, sizeof(fpath), "%s/window-sizes", dir);
 	snprintf(ftmp,  sizeof(ftmp),  "%s.tmp", fpath);
-
+	
 	f = fopen(ftmp, "w");
 	if (!f)
 		return;
@@ -2971,6 +2988,49 @@ sizehints_save(void)
 	fclose(f);
 	rename(ftmp, fpath);
 }
+
+/* update or add a SizeHint entry for client c and persist to disk */
+void
+sizehints_update(Client *c)
+{
+	SizeHint *sh;
+	const char *appid;
+	
+	if (!c)
+		return;
+	
+	appid = client_get_appid(c);
+	if (!appid || !appid[0])
+		return;
+	
+	/* find existing entry */
+	for (sh = sizehints; sh; sh = sh->next) {
+		if (strncmp(sh->app_id, appid, sizeof(sh->app_id) - 1) == 0) {
+			sh->x = c->geom.x;
+			sh->y = c->geom.y;
+			sh->width = c->geom.width - 2 * (int)c->bw;
+			sh->height = c->geom.height - 2 * (int)c->bw;
+			sizehints_save();
+			return;
+		}
+	}
+	
+	/* not found -> create new entry at head */
+	sh = ecalloc(1, sizeof(*sh));
+	if (!sh)
+		return;
+	strncpy(sh->app_id, appid, sizeof(sh->app_id) - 1);
+	sh->x = c->geom.x;
+	sh->y = c->geom.y;
+	sh->width = c->geom.width - 2 * (int)c->bw;
+	sh->height = c->geom.height - 2 * (int)c->bw;
+	sh->next = sizehints;
+	sizehints = sh;
+	
+	sizehints_save();
+}
+
+
 
 SizeHint *
 sizehints_get(const char *app_id)
