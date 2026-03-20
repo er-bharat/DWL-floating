@@ -259,6 +259,7 @@ struct SizeHint {
 	int width;
 	int height;
 	int has_pos; /* 1 if x/y were explicitly saved, 0 if not */
+	int was_maximized;  /* 1 if closed while maximized */
 	SizeHint *next;
 };
 
@@ -384,7 +385,7 @@ static void zoom(const Arg *arg);
 static void sizehints_load(void);
 static void sizehints_save(void);
 static SizeHint *sizehints_get(const char *app_id);
-static void sizehints_set(const char *app_id, int x, int y, int has_pos, int width, int height);
+static void sizehints_set(const char *app_id, int x, int y, int has_pos, int width, int height, int was_maximized);
 static void createforeigntoplevel(Client *c);
 static void factivatenotify(struct wl_listener *listener, void *data);
 static void fclosenotify(struct wl_listener *listener, void *data);
@@ -1020,7 +1021,9 @@ commitnotify(struct wl_listener *listener, void *data)
 		if (!toplevel->parent) {
 			const char *appid = client_get_appid(c);
 			SizeHint *sh = appid ? sizehints_get(appid) : NULL;
-			if (sh && sh->width > 0 && sh->height > 0) {
+			/* If closed maximized, skip pre-setting size — setmaximized()
+			 * in mapnotify will size it to the work area instead. */
+			if (sh && sh->width > 0 && sh->height > 0 && !sh->was_maximized) {
 				wlr_xdg_toplevel_set_size(toplevel, sh->width, sh->height);
 			} else {
 				wlr_xdg_toplevel_set_size(toplevel, 0, 0);
@@ -1986,6 +1989,14 @@ mapnotify(struct wl_listener *listener, void *data)
 	/* Focus and raise the new client */
 	focusclient(c, 1);
 	printstatus();
+	
+	/* Restore maximized state if the window was closed while maximized */
+	if (c->type == XDGShell && !client_get_parent(c)) {
+		const char *appid = client_get_appid(c);
+		SizeHint *sh = appid ? sizehints_get(appid) : NULL;
+		if (sh && sh->was_maximized)
+			setmaximized(c, 1);
+	}
 	
 	unset_fullscreen:
 	m = c->mon ? c->mon : xytomon(c->geom.x, c->geom.y);
@@ -2960,14 +2971,14 @@ sizehints_load(void)
 	const char *dir = sizehints_path();
 	FILE *f;
 	char appid[256];
-	int x, y, w, h;
-
+	int x, y, w, h, maximized;
+	
 	snprintf(fpath, sizeof(fpath), "%s/window-sizes", dir);
 	f = fopen(fpath, "r");
 	if (!f)
 		return;
-	while (fscanf(f, "%255s %d %d %d %d\n", appid, &x, &y, &w, &h) == 5)
-		sizehints_set(appid, x, y, 1, w, h);
+	while (fscanf(f, "%255s %d %d %d %d %d\n", appid, &x, &y, &w, &h, &maximized) == 6)
+		sizehints_set(appid, x, y, 1, w, h, maximized);
 	fclose(f);
 }
 
@@ -2988,12 +2999,11 @@ sizehints_save(void)
 	if (!f)
 		return;
 	for (sh = sizehints; sh; sh = sh->next)
-		fprintf(f, "%s %d %d %d %d\n", sh->app_id, sh->x, sh->y, sh->width, sh->height);
+		fprintf(f, "%s %d %d %d %d %d\n", sh->app_id, sh->x, sh->y, sh->width, sh->height, sh->was_maximized);
 	fclose(f);
 	rename(ftmp, fpath);
 }
 
-/* update or add a SizeHint entry for client c and persist to disk */
 void
 sizehints_update(Client *c)
 {
@@ -3014,6 +3024,7 @@ sizehints_update(Client *c)
 			sh->y = c->geom.y;
 			sh->width = c->geom.width - 2 * (int)c->bw;
 			sh->height = c->geom.height - 2 * (int)c->bw;
+			sh->was_maximized = 0; /* cleared on interactive resize */
 			sizehints_save();
 			return;
 		}
@@ -3028,13 +3039,12 @@ sizehints_update(Client *c)
 	sh->y = c->geom.y;
 	sh->width = c->geom.width - 2 * (int)c->bw;
 	sh->height = c->geom.height - 2 * (int)c->bw;
+	sh->was_maximized = 0;
 	sh->next = sizehints;
 	sizehints = sh;
 	
 	sizehints_save();
 }
-
-
 
 SizeHint *
 sizehints_get(const char *app_id)
@@ -3047,7 +3057,7 @@ sizehints_get(const char *app_id)
 }
 
 void
-sizehints_set(const char *app_id, int x, int y, int has_pos, int width, int height)
+sizehints_set(const char *app_id, int x, int y, int has_pos, int width, int height, int was_maximized)
 {
 	SizeHint *sh = sizehints_get(app_id);
 	if (!sh) {
@@ -3061,8 +3071,9 @@ sizehints_set(const char *app_id, int x, int y, int has_pos, int width, int heig
 		sh->y       = y;
 		sh->has_pos = 1;
 	}
-	sh->width  = width;
-	sh->height = height;
+	sh->width        = width;
+	sh->height       = height;
+	sh->was_maximized = was_maximized;
 }
 
 void
@@ -3262,13 +3273,14 @@ unmapnotify(struct wl_listener *listener, void *data)
 				? &c->prev : &c->geom;
 		int cw = savebox->width  - 2 * (int)c->bw;
 		int ch = savebox->height - 2 * (int)c->bw;
-		if (appid && appid[0] && cw > 0 && ch > 0) {
-			/* Save position too, but only for floating windows — tiled
-			 * positions are determined by the layout and not meaningful. */
-			int save_pos = c->isfloating && !c->isfullscreen;
-			sizehints_set(appid, savebox->x, savebox->y, save_pos, cw, ch);
-			sizehints_save();
-		}
+	if (appid && appid[0] && cw > 0 && ch > 0) {
+		/* Save position too, but only for floating windows — tiled
+		 * positions are determined by the layout and not meaningful. */
+		int save_pos = c->isfloating && !c->isfullscreen;
+		int was_max  = c->ismaximized && !c->isfullscreen;
+		sizehints_set(appid, savebox->x, savebox->y, save_pos, cw, ch, was_max);
+		sizehints_save();
+	}
 	}
 
 	if (client_is_unmanaged(c)) {
