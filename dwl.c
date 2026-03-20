@@ -994,7 +994,7 @@ void
 commitnotify(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, commit);
-
+	
 	if (c->surface.xdg->initial_commit) {
 		
 		struct wlr_xdg_toplevel *toplevel = c->surface.xdg->toplevel;
@@ -1009,12 +1009,12 @@ commitnotify(struct wl_listener *listener, void *data)
 			client_set_scale(client_surface(c), c->mon->wlr_output->scale);
 		}
 		setmon(c, NULL, 0); /* Make sure to reapply rules in mapnotify() */
-
+		
 		wlr_xdg_toplevel_set_wm_capabilities(c->surface.xdg->toplevel,
-				WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
+											 WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
 		if (c->decoration)
 			requestdecorationmode(&c->set_decoration_mode, c->decoration);
-
+		
 		/*restore the size of the windows*/
 		/* Only restore size for non-dialog windows */
 		if (!toplevel->parent) {
@@ -1029,14 +1029,15 @@ commitnotify(struct wl_listener *listener, void *data)
 			/* Dialogs: let client pick size */
 			wlr_xdg_toplevel_set_size(toplevel, 0, 0);
 		}
-
-        return;
+		
+		return;
 	}
-
+	
 	/* For floating windows apply saved position every commit until the
 	 * client has acknowledged its configure (resize != 0 means pending).
-	 * This overwrites any 0,0 the client may have set itself. */
-	if (c->isfloating && !c->isfullscreen && c->type == XDGShell) {
+	 * This overwrites any 0,0 the client may have set itself.
+	 * Skip when maximized — we don't want hint coords fighting the work area. */
+	if (c->isfloating && !c->isfullscreen && !c->ismaximized && c->type == XDGShell) {
 		const char *appid = client_get_appid(c);
 		SizeHint *sh = appid ? sizehints_get(appid) : NULL;
 		if (sh && sh->has_pos && c->geom.x == 0 && c->geom.y == 0) {
@@ -1044,8 +1045,11 @@ commitnotify(struct wl_listener *listener, void *data)
 			c->geom.y = sh->y;
 		}
 	}
-	resize(c, c->geom, (c->isfloating && !c->isfullscreen));
-
+	/* Don't treat maximized windows as interactive — that would call
+	 * sizehints_update() and corrupt the saved hint with the inflated
+	 * work-area geometry. */
+	resize(c, c->geom, (c->isfloating && !c->isfullscreen && !c->ismaximized));
+	
 	/* mark a pending resize as completed */
 	if (c->resize && c->resize <= c->surface.xdg->current.configure_serial)
 		c->resize = 0;
@@ -2545,8 +2549,8 @@ setmaximized(Client *c, int maximized)
 		/* Zero out the restore position so that unmaximize always lands at
 		 * (0, 0) and so that closing while maximized never persists the
 		 * inflated work-area position into the saved size-hint. */
-		c->prev.x = 0;
-		c->prev.y = 0;
+		// c->prev.x = 0;
+		// c->prev.y = 0;
 		/* Fill the monitor's usable work area (respects layer-shell panels) */
 		resize(c, c->mon->w, 0);
 	} else {
