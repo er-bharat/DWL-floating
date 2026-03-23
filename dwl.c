@@ -531,17 +531,13 @@ applybounds(Client *c, struct wlr_box *bbox)
 void
 applyrules(Client *c)
 {
-	
-	/* rule matching */
 	const char *appid, *title;
 	uint32_t newtags = 0;
 	int i;
 	const Rule *r;
-	SizeHint *sh;   
 	Monitor *mon, *m;
 	
 	appid = client_get_appid(c);
-	sh = appid ? sizehints_get(appid) : NULL; 
 	mon = selmon;
 	
 	title = client_get_title(c);
@@ -550,41 +546,23 @@ applyrules(Client *c)
 		wlr_foreign_toplevel_handle_v1_set_app_id(c->foreign_toplevel, appid);
 		wlr_foreign_toplevel_handle_v1_set_title(c->foreign_toplevel, title);
 	}
-
+	
 	for (r = rules; r < END(rules); r++) {
 		if ((!r->title || strstr(title, r->title))
-				&& (!r->id || strstr(appid, r->id))) {
+			&& (!r->id || strstr(appid, r->id))) {
 			c->isfloating = r->isfloating;
-			newtags |= r->tags;
-			i = 0;
-			wl_list_for_each(m, &mons, link) {
-				if (r->monitor == i++)
-					mon = m;
-			}
+		newtags |= r->tags;
+		i = 0;
+		wl_list_for_each(m, &mons, link) {
+			if (r->monitor == i++)
+				mon = m;
 		}
+			}
 	}
-
+	
 	c->isfloating |= client_is_float_type(c);
 	setmon(c, mon, newtags);
 	
-	// === NEW: center new windows/dialogs if no saved pos ===
-	// appid = client_get_appid(c); // reuse existing appid variable
-	// SizeHint *sh = appid ? sizehints_get(appid) : NULL;
-	
-	if (!(sh && sh->has_pos)) {
-		Client *parent = client_get_parent(c);
-		
-		if (parent) {
-			// center inside parent area
-			c->geom.x = parent->geom.x + (parent->geom.width - c->geom.width) / 2;
-			c->geom.y = parent->geom.y + (parent->geom.height - c->geom.height) / 2;
-		} else {
-			// center on monitor
-			c->geom.x = c->mon->m.x + (c->mon->m.width - c->geom.width) / 2;
-			c->geom.y = c->mon->m.y + (c->mon->m.height - c->geom.height) / 2;
-		}
-	}
-	// === END CENTERING LOGIC ===
 }
 
 void
@@ -1969,9 +1947,13 @@ mapnotify(struct wl_listener *listener, void *data)
 	 * we always consider floating, clients that have parent and thus
 	 * we set the same tags and monitor as its parent.
 	 * If there is no parent, apply rules */
+	// AFTER
 	if ((p = client_get_parent(c))) {
 		c->isfloating = 1;
 		setmon(c, p->mon, p->tags);
+		/* Center dialog over its parent — geom now includes borders */
+		c->geom.x = p->geom.x + (p->geom.width  - c->geom.width)  / 2;
+		c->geom.y = p->geom.y + (p->geom.height - c->geom.height) / 2;
 	} else {
 		/* Pre-load saved position into geom before applyrules/setmon so
 		 * that setmon's resize(c, c->geom, 0) and the layout engine all
